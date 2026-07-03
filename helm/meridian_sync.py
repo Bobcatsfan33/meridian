@@ -132,7 +132,7 @@ def validate_digest(digest: dict, expect_date: str) -> list:
         if isinstance(arr, list) and name in counts and counts[name] != len(arr):
             errors.append(f"counts.{name}={counts[name]} != len(array)={len(arr)}")
     for row in digest.get("flow_candidates", []) or []:
-        if abs(row.get("move_pct", 0.0)) > SUSPECT_MOVE_ABS:
+        if abs(row.get("move_pct") or 0.0) > SUSPECT_MOVE_ABS:
             errors.append(
                 f"flow candidate {row.get('ticker')} |move| "
                 f"{row.get('move_pct'):+.2%} > {SUSPECT_MOVE_ABS:.0%} — possible "
@@ -202,7 +202,7 @@ def _build_digest_from_api(date: str) -> dict:
     def tag(row):
         row = dict(row)
         row["in_universe"] = row.get("ticker") in HELM_UNIVERSE
-        row["move_pct_display"] = round(row.get("move_pct", 0) * 100, 2)
+        row["move_pct_display"] = round((row.get("move_pct") or 0) * 100, 2)
         return row
 
     flow, gamma, leak, sympathy = [], [], [], []
@@ -210,8 +210,11 @@ def _build_digest_from_api(date: str) -> dict:
     for row in scanner:
         pat = row.get("pattern")
         tier = row.get("tier")
-        resid = row.get("residual", 1.0)
-        move = abs(row.get("move_pct", 0.0))
+        # watchlist rows are graceful cards: move_pct (and residual) can be
+        # present-but-None — .get() defaults don't apply to explicit nulls.
+        resid = row.get("residual")
+        resid = 1.0 if resid is None else resid
+        move = abs(row.get("move_pct") or 0.0)
         if pat == "gamma_squeeze":
             gamma.append(tag(row))
         if pat in FLOW_PATTERNS and tier in FLOW_TIERS and resid <= FLOW_RESIDUAL_MAX:

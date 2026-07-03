@@ -77,3 +77,23 @@ def test_publish_pushes_when_commit_is_noop(repo, tmp_path):
     ms.publish(str(repo), str(out))
     assert _remote_date(repo) == DATE
 
+
+def test_api_fallback_tolerates_null_move_pct(monkeypatch):
+    # /api/scanner watchlist rows are graceful cards: move_pct can be an
+    # explicit null. The fallback build must not abs(None)-crash on them.
+    wl_row = {"ticker": "NVDA", "move_pct": None, "pattern": "none", "tier": "Unknown",
+              "confidence": 0.0, "residual": 1.0, "residual_basis": "structural",
+              "data_source": "universe", "proxy_data": False, "move_class": "none",
+              "initiating": None}
+    ranked = dict(wl_row, ticker="AAPL", move_pct=0.03, pattern="options_led_proxy",
+                  tier="High", confidence=0.8, residual=0.2)
+
+    def fake_get(path):
+        if "scanner" in path:
+            return {"watchlist": [wl_row], "ranked": [ranked]}, "application/json"
+        return "Regime: mid_vol tags: mid_vol, range", "text/plain"
+
+    monkeypatch.setattr(ms, "_get", fake_get)
+    digest = ms._build_digest_from_api(DATE)
+    assert digest["counts"]["flow_candidates"] == len(digest["flow_candidates"]) == 1
+    assert ms.validate_digest(digest, DATE) == []
