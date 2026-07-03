@@ -126,11 +126,14 @@ def validate_digest(digest: dict, expect_date: str) -> list:
     if digest.get("meridian_date") != expect_date:
         errors.append(f"meridian_date {digest.get('meridian_date')!r} != expected {expect_date!r}")
     counts = digest.get("counts", {})
-    for name in ("flow_candidates", "gamma_squeeze", "price_before_news",
-                 "sympathy_beta_deprioritize"):
-        arr = digest.get(name)
+    # counts key -> top-level array (mirrors COUNT_TO_ARRAY in scripts/validate_feed.py)
+    for name, arr_key in (("flow_candidates", "flow_candidates"),
+                          ("gamma_squeeze", "gamma_squeeze"),
+                          ("price_before_news", "price_before_news"),
+                          ("sympathy_beta", "sympathy_beta_deprioritize")):
+        arr = digest.get(arr_key)
         if isinstance(arr, list) and name in counts and counts[name] != len(arr):
-            errors.append(f"counts.{name}={counts[name]} != len(array)={len(arr)}")
+            errors.append(f"counts.{name}={counts[name]} != len({arr_key})={len(arr)}")
     for row in digest.get("flow_candidates", []) or []:
         if abs(row.get("move_pct") or 0.0) > SUSPECT_MOVE_ABS:
             errors.append(
@@ -240,13 +243,13 @@ def _build_digest_from_api(date: str) -> dict:
             0 if r.get("in_universe") else 1,
             tier_rank.get(r.get("tier"), 9),
             -(r.get("confidence") or 0),
-            r.get("residual", 1.0),
+            1.0 if r.get("residual") is None else r["residual"],
         )
 
     flow.sort(key=key)
     gamma.sort(key=key)
     sympathy.sort(key=lambda r: (0 if r.get("in_universe") else 1,
-                                 -abs(r.get("move_pct", 0))))
+                                 -abs(r.get("move_pct") or 0)))
 
     # audit fix: publish truncated arrays and make counts MATCH what's published
     gamma = gamma[:MAX_PER_LIST]
@@ -264,7 +267,7 @@ def _build_digest_from_api(date: str) -> dict:
             "flow_candidates": len(flow),
             "gamma_squeeze": len(gamma),
             "price_before_news": len(leak),
-            "sympathy_beta_deprioritize": len(sympathy),
+            "sympathy_beta": len(sympathy),  # validator maps this to sympathy_beta_deprioritize
         },
         "notes": (
             "EOD attribution of the prior session. Use as pre-market regime + "
