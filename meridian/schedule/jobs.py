@@ -106,6 +106,15 @@ def run_postclose(
 
     res.labeled = len(label_date_range(cfg, target_date, target_date))
     res.steps.append("label")
+
+    # refresh reliability curves nightly so calibration (and the relearn gates)
+    # always reflect the newest labeled outcomes; cheap and never fatal
+    try:
+        from ..predict.calibrate import calibrate
+        calibrate(cfg)
+        res.steps.append("calibrate")
+    except Exception:  # calibration is an output artifact; never fatal for the batch
+        logger.exception("calibration refresh failed for %s", target_date)
     return res
 
 

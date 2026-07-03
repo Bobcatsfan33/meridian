@@ -119,7 +119,9 @@ engine:
       corroboration: 0.15
       lead_lag: 0.10
       hit_rate: 0.10
-    neutral_hit_rate: 0.50          # until the predictive engine exists (Phase 6)
+    neutral_hit_rate: 0.50          # fallback prior when a pattern lacks labeled history
+    hit_rate_horizon: "+1d"         # labeled outcome horizon feeding the hit_rate leg
+    hit_rate_min_n: 25              # outcomes required before a realized rate is trusted
     min_residual: 0.05              # explanation is never rounded to 100%
     tier_high: 0.70
     tier_medium: 0.45

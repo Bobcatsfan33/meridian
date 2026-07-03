@@ -138,6 +138,7 @@ def build_evidence(
     explained_fraction: float | None = None,
     residual_basis: str = "structural",
     data_source: str = "live",
+    hit_rate: float | None = None,
 ) -> dict[str, Any]:
     catalysts = catalysts or []
     proxy_options = data_source == "fixture"          # synthetic chain -> tier-capped
@@ -151,6 +152,7 @@ def build_evidence(
         completeness=completeness, drivers=drivers_in, corroboration_count=corroboration,
         lead_lag_strength=lead_lag_strength, cfg_scoring=cfg_scoring,
         explained_fraction=explained_fraction, residual_basis=residual_basis,
+        hit_rate=hit_rate,
     )
     sector_abn = bindings["S"].abnormality if bindings.get("S") else None
     target_abn = bindings["P"].abnormality if bindings.get("P") else 0.0

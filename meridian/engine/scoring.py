@@ -1,7 +1,9 @@
 """Layer-3 scoring (ROADMAP §9): transparent weighted confidence + driver attribution.
 
 Confidence is a renormalized weighted blend of completeness, abnormality, corroboration,
-lead-lag strength, and historical hit-rate (neutral until Phase 6). Attribution splits
+lead-lag strength, and historical hit-rate. The hit-rate leg is fed by realized
+outcomes via predict.feedback when enough labeled history exists (Phase 6 loop);
+callers that pass hit_rate=None get the configured neutral prior. Attribution splits
 the *explained* fraction across drivers; HARD RULE: sum(driver weights) + residual = 1.0,
 and the explained fraction is capped so the residual is never rounded to zero. Each
 weight expands to its four inputs (§9). Pure & golden-tested.
@@ -44,6 +46,7 @@ def score(
     cfg_scoring: dict,
     explained_fraction: float | None = None,
     residual_basis: str = "structural",
+    hit_rate: float | None = None,
 ) -> ScoreResult:
     """L3 confidence + attribution.
 
@@ -54,7 +57,9 @@ def score(
     and sum(weights) + residual == 1.0.
     """
     w = cfg_scoring.get("weights", {})
-    hit_rate = float(cfg_scoring.get("neutral_hit_rate", 0.5))
+    if hit_rate is None:                     # no feedback available -> neutral prior
+        hit_rate = float(cfg_scoring.get("neutral_hit_rate", 0.5))
+    hit_rate = max(0.0, min(1.0, float(hit_rate)))
     min_resid = float(cfg_scoring.get("min_residual", 0.05))
 
     abn = _mean([d.contribution for d in drivers]) if drivers else 0.0

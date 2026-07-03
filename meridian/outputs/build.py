@@ -20,6 +20,7 @@ from ..engine import match as M
 from ..engine.patterns import load_patterns
 from ..engine.structural import MatchEvent
 from ..ingest.clock import market_close_utc
+from ..predict.feedback import hit_rate_for, load_hit_rates
 from ..state import baseline as bl
 from ..storage import connect
 from . import phrases
@@ -118,6 +119,17 @@ def build_explanations(cfg: Config, target_date: dt.date,
         firings = _best_firing_per_ticker(con, target_date, pattern_id)
         scoring_cfg = cfg.match_cfg and cfg.engine.get("scoring", {}) or {}
 
+        # Phase-6 feedback: realized hit-rates (past outcomes only, predict.label)
+        # feed the hit_rate leg of scoring; neutral prior until a (pattern, regime)
+        # cell reaches hit_rate_min_n samples. Loaded once per build.
+        regime_row = con.execute(
+            "SELECT regime_label FROM regimes_daily WHERE trade_date=?",
+            [target_date]).fetchone()
+        regime_label = regime_row[0] if regime_row else None
+        hr_table = load_hit_rates(con, str(scoring_cfg.get("hit_rate_horizon", "+1d")))
+        hr_min_n = int(scoring_cfg.get("hit_rate_min_n", 25))
+        hr_neutral = float(scoring_cfg.get("neutral_hit_rate", 0.5))
+
         evidences: list[dict[str, Any]] = []
         rows: list[tuple] = []
         for fr in firings:
@@ -146,6 +158,8 @@ def build_explanations(cfg: Config, target_date: dt.date,
                 window_start=fr["window_start"], window_end=fr["window_end"], catalysts=catalysts,
                 explained_fraction=explained_fraction, residual_basis=residual_basis,
                 data_source=data_source,
+                hit_rate=hit_rate_for(hr_table, fr["pattern_id"], regime_label,
+                                      min_n=hr_min_n, neutral=hr_neutral),
             )
             _assert_residual(ev, float(scoring_cfg.get("min_residual", 0.05)))
             evidences.append(ev)
