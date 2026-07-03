@@ -132,7 +132,7 @@ def validate_digest(digest: dict, expect_date: str) -> list:
         if isinstance(arr, list) and name in counts and counts[name] != len(arr):
             errors.append(f"counts.{name}={counts[name]} != len(array)={len(arr)}")
     for row in digest.get("flow_candidates", []) or []:
-        if abs(row.get("move_pct", 0.0)) > SUSPECT_MOVE_ABS:
+        if abs(row.get("move_pct") or 0.0) > SUSPECT_MOVE_ABS:
             errors.append(
                 f"flow candidate {row.get('ticker')} |move| "
                 f"{row.get('move_pct'):+.2%} > {SUSPECT_MOVE_ABS:.0%} — possible "
@@ -202,7 +202,7 @@ def _build_digest_from_api(date: str) -> dict:
     def tag(row):
         row = dict(row)
         row["in_universe"] = row.get("ticker") in HELM_UNIVERSE
-        row["move_pct_display"] = round(row.get("move_pct", 0) * 100, 2)
+        row["move_pct_display"] = round((row.get("move_pct") or 0) * 100, 2)
         return row
 
     flow, gamma, leak, sympathy = [], [], [], []
@@ -210,8 +210,11 @@ def _build_digest_from_api(date: str) -> dict:
     for row in scanner:
         pat = row.get("pattern")
         tier = row.get("tier")
-        resid = row.get("residual", 1.0)
-        move = abs(row.get("move_pct", 0.0))
+        # watchlist rows are graceful cards: move_pct (and residual) can be
+        # present-but-None — .get() defaults don't apply to explicit nulls.
+        resid = row.get("residual")
+        resid = 1.0 if resid is None else resid
+        move = abs(row.get("move_pct") or 0.0)
         if pat == "gamma_squeeze":
             gamma.append(tag(row))
         if pat in FLOW_PATTERNS and tier in FLOW_TIERS and resid <= FLOW_RESIDUAL_MAX:
@@ -296,21 +299,36 @@ def publish(repo: Optional[str], local_path: str) -> None:
         f.write(data)
     try:
         subprocess.run(["git", "-C", repo, "add", PUBLISH_PATH], check=True)
-        subprocess.run(["git", "-C", repo, "commit", "-m",
-                        f"helm feed {datetime.now().date()} (validated)"], check=True)
-        subprocess.run(["git", "-C", repo, "push", "origin", PUBLISH_BRANCH], check=True)
+        # "nothing to commit" is fine (a previous run may have committed but failed
+        # to push) — it must NOT abort the push below.
+        commit = subprocess.run(["git", "-C", repo, "commit", "-m",
+                                 f"helm feed {datetime.now().date()} (validated)"],
+                                capture_output=True, text=True)
+        if commit.returncode != 0 and "nothing to commit" not in commit.stdout + commit.stderr:
+            raise subprocess.CalledProcessError(commit.returncode, commit.args,
+                                                commit.stdout, commit.stderr)
+        subprocess.run(["git", "-C", repo, "push", "origin", f"HEAD:{PUBLISH_BRANCH}"],
+                       check=True)
         print(f"[publish] pushed {PUBLISH_PATH} -> origin/{PUBLISH_BRANCH}")
     except subprocess.CalledProcessError as e:
-        print(f"[publish] git step failed (nothing to commit is OK): {e}")
+        print(f"[publish] git publish FAILED: {e}", file=sys.stderr)
+        sys.exit(4)
 
 
 def already_published(repo: Optional[str], date: str) -> bool:
+    """True only if the feed on origin/<branch> already carries `date`. The
+    working-tree file is the SOURCE we publish from (run_postclose writes it),
+    so checking it would skip every publish of a fresh, not-yet-pushed digest."""
     if not repo:
         return False
-    p = os.path.join(repo, PUBLISH_PATH)
+    r = subprocess.run(
+        ["git", "-C", repo, "show", f"origin/{PUBLISH_BRANCH}:{PUBLISH_PATH}"],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        return False
     try:
-        with open(p) as f:
-            return json.load(f).get("meridian_date") == date
+        return json.loads(r.stdout).get("meridian_date") == date
     except Exception:  # noqa: BLE001
         return False
 
