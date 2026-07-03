@@ -2,6 +2,7 @@ import datetime as dt
 import json
 import os
 import pathlib
+import shutil
 
 import pytest
 
@@ -15,11 +16,19 @@ NOW = dt.datetime(2026, 6, 27, 13, 30, 0, tzinfo=dt.timezone.utc)
 TRADE_DATE = dt.date(2026, 6, 26)
 
 
-@pytest.fixture()
-def tmp_db(tmp_path) -> pathlib.Path:
+@pytest.fixture(scope="session")
+def _template_db(tmp_path_factory) -> pathlib.Path:
+    """Schema+universe are identical for every test: build once, copy per test."""
     cfg = Config.load()
-    db = tmp_path / "test.duckdb"
+    db = tmp_path_factory.mktemp("template") / "template.duckdb"
     init_db(db, cfg.universe_file)
+    return db
+
+
+@pytest.fixture()
+def tmp_db(tmp_path, _template_db) -> pathlib.Path:
+    db = tmp_path / "test.duckdb"
+    shutil.copyfile(_template_db, db)
     return db
 
 
