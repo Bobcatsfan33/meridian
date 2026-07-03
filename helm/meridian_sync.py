@@ -296,21 +296,36 @@ def publish(repo: Optional[str], local_path: str) -> None:
         f.write(data)
     try:
         subprocess.run(["git", "-C", repo, "add", PUBLISH_PATH], check=True)
-        subprocess.run(["git", "-C", repo, "commit", "-m",
-                        f"helm feed {datetime.now().date()} (validated)"], check=True)
-        subprocess.run(["git", "-C", repo, "push", "origin", PUBLISH_BRANCH], check=True)
+        # "nothing to commit" is fine (a previous run may have committed but failed
+        # to push) — it must NOT abort the push below.
+        commit = subprocess.run(["git", "-C", repo, "commit", "-m",
+                                 f"helm feed {datetime.now().date()} (validated)"],
+                                capture_output=True, text=True)
+        if commit.returncode != 0 and "nothing to commit" not in commit.stdout + commit.stderr:
+            raise subprocess.CalledProcessError(commit.returncode, commit.args,
+                                                commit.stdout, commit.stderr)
+        subprocess.run(["git", "-C", repo, "push", "origin", f"HEAD:{PUBLISH_BRANCH}"],
+                       check=True)
         print(f"[publish] pushed {PUBLISH_PATH} -> origin/{PUBLISH_BRANCH}")
     except subprocess.CalledProcessError as e:
-        print(f"[publish] git step failed (nothing to commit is OK): {e}")
+        print(f"[publish] git publish FAILED: {e}", file=sys.stderr)
+        sys.exit(4)
 
 
 def already_published(repo: Optional[str], date: str) -> bool:
+    """True only if the feed on origin/<branch> already carries `date`. The
+    working-tree file is the SOURCE we publish from (run_postclose writes it),
+    so checking it would skip every publish of a fresh, not-yet-pushed digest."""
     if not repo:
         return False
-    p = os.path.join(repo, PUBLISH_PATH)
+    r = subprocess.run(
+        ["git", "-C", repo, "show", f"origin/{PUBLISH_BRANCH}:{PUBLISH_PATH}"],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        return False
     try:
-        with open(p) as f:
-            return json.load(f).get("meridian_date") == date
+        return json.loads(r.stdout).get("meridian_date") == date
     except Exception:  # noqa: BLE001
         return False
 
