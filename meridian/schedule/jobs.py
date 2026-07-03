@@ -11,6 +11,7 @@ import os
 from dataclasses import dataclass, field
 
 from ..config import Config
+from ..trading_calendar import is_trading_day
 
 _FLOW_PATTERNS = ["gamma_squeeze", "dark_pool_accumulation"]
 
@@ -53,6 +54,16 @@ def run_postclose(
     from ..predict.label import label_date_range
 
     res = DayRunResult(target_date=target_date)
+
+    # Holiday/weekend guard: attributing a session that never happened poisons
+    # move_explanations/pattern_firings/regimes_daily with null-move junk that
+    # the API and the Helm feed then serve as if it were real (2026-07-03 bug).
+    if not is_trading_day(target_date):
+        logger.warning("run_postclose skipped: %s is not a US trading day "
+                       "(weekend or market holiday)", target_date)
+        res.steps.append("skipped:not_trading_day")
+        return res
+
     selected = adapters or default_adapters(cfg)
 
     res.normalized = run_ingest(cfg, target_date, selected=selected).total_normalized

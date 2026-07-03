@@ -39,7 +39,7 @@ import re
 import subprocess
 import sys
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
 # ---------------------------------------------------------------------------
@@ -100,12 +100,72 @@ def latest_date() -> str:
     return sorted(dates, reverse=True)[0]
 
 
+# --- US market calendar (stdlib mirror of meridian/trading_calendar.py) -----
+def _easter(year: int) -> date:
+    a = year % 19
+    b, c = divmod(year, 100)
+    d, e = divmod(b, 4)
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = divmod(c, 4)
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month, day = divmod(h + l - 7 * m + 114, 31)
+    return date(year, month, day + 1)
+
+
+def _observed(d: date) -> date:
+    if d.weekday() == 5:
+        return d - timedelta(days=1)
+    if d.weekday() == 6:
+        return d + timedelta(days=1)
+    return d
+
+
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
+    d = date(year, month, 1)
+    d += timedelta(days=(weekday - d.weekday()) % 7)
+    return d + timedelta(weeks=n - 1)
+
+
+def _last_weekday(year: int, month: int, weekday: int) -> date:
+    d = date(year + (month == 12), month % 12 + 1, 1) - timedelta(days=1)
+    return d - timedelta(days=(d.weekday() - weekday) % 7)
+
+
+def us_market_holidays(year: int) -> set:
+    """Observed NYSE full-close holidays (New Year's on a Saturday: not observed)."""
+    hols = {
+        _nth_weekday(year, 1, 0, 3),           # MLK Day
+        _nth_weekday(year, 2, 0, 3),           # Washington's Birthday
+        _easter(year) - timedelta(days=2),     # Good Friday
+        _last_weekday(year, 5, 0),             # Memorial Day
+        _observed(date(year, 6, 19)),          # Juneteenth
+        _observed(date(year, 7, 4)),           # Independence Day
+        _nth_weekday(year, 9, 0, 1),           # Labor Day
+        _nth_weekday(year, 11, 3, 4),          # Thanksgiving
+        _observed(date(year, 12, 25)),         # Christmas
+    }
+    ny = date(year, 1, 1)
+    if ny.weekday() == 6:
+        hols.add(date(year, 1, 2))
+    elif ny.weekday() < 5:
+        hols.add(ny)
+    return hols
+
+
+def is_trading_day(d: date) -> bool:
+    return d.weekday() < 5 and d not in us_market_holidays(d.year)
+
+
 def expected_trading_day() -> str:
-    """Most recent weekday (Mon-Fri) in local time. Holidays aren't modeled — on a
-    holiday the date simply won't match, the bridge skips, and Helm's staleness
-    guard ignores a non-current feed."""
+    """Most recent US trading day (weekends AND market holidays skipped) in local
+    time. On a holiday this returns the prior session, so the bridge either
+    re-confirms an already-published feed (no-op) or skips — never builds a
+    digest for a session that didn't happen (the 2026-07-03 bug)."""
     d = datetime.now().date()
-    while d.weekday() >= 5:
+    while not is_trading_day(d):
         d -= timedelta(days=1)
     return d.isoformat()
 
@@ -220,7 +280,9 @@ def _build_digest_from_api(date: str) -> dict:
         move = abs(row.get("move_pct") or 0.0)
         if pat == "gamma_squeeze":
             gamma.append(tag(row))
-        if pat in FLOW_PATTERNS and tier in FLOW_TIERS and resid <= FLOW_RESIDUAL_MAX:
+        if (pat in FLOW_PATTERNS and tier in FLOW_TIERS and resid <= FLOW_RESIDUAL_MAX
+                and row.get("move_pct") is not None):
+            # move_pct None = graceful/no-session card — never a flow candidate.
             # audit fix: quarantine implausible movers (corporate-action artifacts)
             if move > SUSPECT_MOVE_ABS:
                 suspect.append(tag(row))
@@ -310,8 +372,15 @@ def publish(repo: Optional[str], local_path: str) -> None:
         if commit.returncode != 0 and "nothing to commit" not in commit.stdout + commit.stderr:
             raise subprocess.CalledProcessError(commit.returncode, commit.args,
                                                 commit.stdout, commit.stderr)
-        subprocess.run(["git", "-C", repo, "push", "origin", f"HEAD:{PUBLISH_BRANCH}"],
-                       check=True)
+        push = subprocess.run(["git", "-C", repo, "push", "origin", f"HEAD:{PUBLISH_BRANCH}"],
+                              capture_output=True, text=True)
+        if push.returncode != 0:
+            # Non-fast-forward (remote moved, e.g. a code commit): rebase and retry once.
+            print("[publish] push rejected — pulling --rebase and retrying…")
+            subprocess.run(["git", "-C", repo, "pull", "--rebase", "origin", PUBLISH_BRANCH],
+                           check=True)
+            subprocess.run(["git", "-C", repo, "push", "origin", f"HEAD:{PUBLISH_BRANCH}"],
+                           check=True)
         print(f"[publish] pushed {PUBLISH_PATH} -> origin/{PUBLISH_BRANCH}")
     except subprocess.CalledProcessError as e:
         print(f"[publish] git publish FAILED: {e}", file=sys.stderr)
