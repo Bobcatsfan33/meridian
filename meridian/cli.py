@@ -132,7 +132,7 @@ def _fmt(x: float) -> str:
 @app.command(name="ingest-intraday")
 def ingest_intraday(
     date: str = typer.Option(..., help="Trade date, YYYY-MM-DD"),
-    interval: str = typer.Option(None, help="Bar interval (default from config, e.g. 5m)"),
+    interval: str = typer.Option(None, help="Bar interval (default from config: 1m)"),
     ticker: list[str] = typer.Option(None, "--ticker", "-t", help="Symbols (repeatable)"),
     config: str = typer.Option(None, help="Path to config.yaml"),
 ):
