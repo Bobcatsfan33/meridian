@@ -1,6 +1,6 @@
 """Intraday bar ingestion (Step A2 / Phase 7 intraday loop).
 
-Fetches intraday OHLCV bars (default 5m) and writes them into ticker_state_1m at
+Fetches intraday OHLCV bars (default 1m) and writes them into ticker_state_1m at
 intraday granularity (ts = bar CLOSE, UTC). Daily ingestion is unchanged. No-lookahead:
 only bars whose close is <= the run clock and strictly before the session close are kept
 (the exact session-close row belongs to the daily builder). Idempotent per (symbol, day).
@@ -23,12 +23,18 @@ class IntradaySummary:
     interval: str
     n_symbols: int = 0
     n_rows: int = 0
+    n_requested: int = 0
+    missing_symbols: tuple[str, ...] = ()
+
+
+class IntradayUnavailable(RuntimeError):
+    """The cycle produced no closed, usable bars and must not be treated as successful."""
 
 
 def run_intraday(cfg: Config, target_date: dt.date, interval: str | None = None,
                  symbols: list[str] | None = None, now: dt.datetime | None = None) -> IntradaySummary:
     now = (now or dt.datetime.now(UTC)).astimezone(UTC).replace(tzinfo=None)
-    interval = interval or cfg.raw.get("adapters", {}).get("yfinance", {}).get("intraday_interval", "5m")
+    interval = interval or cfg.raw.get("adapters", {}).get("yfinance", {}).get("intraday_interval", "1m")
     mins = interval_minutes(interval)
     close_ts = market_close_utc(target_date).replace(tzinfo=None)
     syms = symbols or _default_symbols(cfg)
@@ -37,7 +43,8 @@ def run_intraday(cfg: Config, target_date: dt.date, interval: str | None = None,
     bars_by_sym = adapter.download_intraday(syms, target_date, interval)
 
     con = connect(cfg.duckdb_path)
-    summ = IntradaySummary(target_date=target_date, interval=interval)
+    summ = IntradaySummary(target_date=target_date, interval=interval, n_requested=len(syms),
+                           missing_symbols=tuple(sorted(set(syms) - set(bars_by_sym))))
     try:
         for sym, bars in bars_by_sym.items():
             rows = [
@@ -56,6 +63,11 @@ def run_intraday(cfg: Config, target_date: dt.date, interval: str | None = None,
                 [(a, b, c, d, _null(e), g, _null(h)) for (a, b, c, d, e, g, h) in rows])
             summ.n_symbols += 1
             summ.n_rows += len(rows)
+        if summ.n_rows == 0:
+            raise IntradayUnavailable(
+                f"Yahoo intraday produced no closed usable rows for {target_date} "
+                f"({interval}, {len(syms)} symbols requested)"
+            )
         return summ
     finally:
         con.close()

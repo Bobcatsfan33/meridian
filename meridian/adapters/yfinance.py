@@ -12,13 +12,18 @@ Family mapping:
 from __future__ import annotations
 
 import datetime as dt
+import logging
+import time
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from .base import Adapter, IngestContext, RawEvent, NormalizedEvent
 from ..ingest.clock import market_close_utc, to_utc
 
 _CHUNK = 100  # symbols per yfinance batch request
 _INTERVAL_MINUTES = {"1m": 1, "2m": 2, "5m": 5, "15m": 15, "30m": 30, "60m": 60, "1h": 60, "90m": 90}
+_YAHOO_CHART_HOSTS = ("query1.finance.yahoo.com", "query2.finance.yahoo.com")
+_LOG = logging.getLogger("meridian.yfinance")
 
 
 def interval_minutes(interval: str) -> int:
@@ -166,62 +171,111 @@ class YFinanceAdapter(Adapter):
 
     # --- intraday (Phase 7 / Step A2) ------------------------------------------
     def download_intraday(self, symbols: list[str], date: dt.date,
-                          interval: str = "5m") -> dict[str, list[dict[str, Any]]]:
+                          interval: str = "1m") -> dict[str, list[dict[str, Any]]]:
         """Return {symbol: [bar...]} of intraday bars for `date`. Each bar is
         {start (tz-aware), open, high, low, close, volume}. Resilient to gaps.
 
-        auto_adjust=True for consistency with the daily bars (adjusted prices).
+        Intraday deliberately uses Yahoo's unauthenticated chart endpoint instead of
+        yfinance.download.  The latter shares cookie/crumb state across calls; once Yahoo
+        rate-limits that state, every symbol can keep failing even while the chart endpoint
+        is healthy.  query1/query2 failover and one bounded retry recover transient 429/5xx
+        responses without turning a scheduled cycle into an unbounded wait.
 
-        fd hygiene (intraday runs every few minutes for the whole session): pin the tz
-        cache, reuse ONE requests.Session for the call, and close it; threads=False so no
-        worker threads leak per-cycle handles."""
+        FD hygiene: one requests.Session is reused for the cycle and always closed."""
         import requests
-        import yfinance as yf
 
         configure_yfinance()
-        end = date + dt.timedelta(days=1)
         out: dict[str, list[dict[str, Any]]] = {}
         session = requests.Session()
+        session.headers.update({
+            "Accept": "application/json",
+            # Yahoo currently rate-limits a fabricated full Chrome UA from this path,
+            # while the chart response accepts the neutral UA.
+            "User-Agent": "Mozilla/5.0",
+        })
         try:
-            for i in range(0, len(symbols), _CHUNK):
-                chunk = symbols[i : i + _CHUNK]
-                kw = dict(start=date.isoformat(), end=end.isoformat(), interval=interval,
-                          auto_adjust=True, progress=False, threads=False, group_by="ticker")
-                try:
-                    df = yf.download(chunk, session=session, **kw)
-                except TypeError:           # session not supported in this yfinance version
-                    df = yf.download(chunk, **kw)
-                except Exception:
-                    continue
-                out.update(self._intraday_extract(df, chunk))
+            for symbol in symbols:
+                bars = self._download_intraday_chart(session, symbol, date, interval)
+                if bars:
+                    out[symbol] = bars
         finally:
             session.close()
+        missing = sorted(set(symbols) - set(out))
+        if missing:
+            _LOG.warning("Yahoo intraday returned no bars for %d/%d symbols: %s",
+                         len(missing), len(symbols), ",".join(missing))
         return out
 
     @staticmethod
-    def _intraday_extract(df, chunk: list[str]) -> dict[str, list[dict[str, Any]]]:
-        import math
+    def _download_intraday_chart(session, symbol: str, date: dt.date,
+                                 interval: str) -> list[dict[str, Any]]:
+        """Fetch one symbol with host failover and a single bounded retry."""
+        start = dt.datetime.combine(date, dt.time.min, tzinfo=dt.timezone.utc)
+        end = start + dt.timedelta(days=1)
+        params = {
+            "period1": int(start.timestamp()),
+            "period2": int(end.timestamp()),
+            "interval": interval,
+            "includePrePost": "false",
+            "events": "div,splits",
+        }
+        for attempt in range(2):
+            for host in _YAHOO_CHART_HOSTS:
+                try:
+                    response = session.get(
+                        f"https://{host}/v8/finance/chart/{symbol}",
+                        params=params,
+                        timeout=10,
+                    )
+                    if response.status_code == 200:
+                        bars = YFinanceAdapter._chart_bars(response.json(), date)
+                        if bars:
+                            return bars
+                    elif response.status_code not in {429, 500, 502, 503, 504}:
+                        response.raise_for_status()
+                except Exception as exc:
+                    _LOG.debug("Yahoo chart fetch failed for %s via %s: %s",
+                               symbol, host, exc)
+            if attempt == 0:
+                time.sleep(0.5)
+        return []
 
-        out: dict[str, list[dict[str, Any]]] = {}
-        if df is None or len(df) == 0:
-            return out
-        single = len(chunk) == 1
-        for symbol in chunk:
-            try:
-                sub = df if single else df[symbol]
-            except Exception:
+    @staticmethod
+    def _chart_bars(payload: dict[str, Any], date: dt.date) -> list[dict[str, Any]]:
+        """Pure Yahoo chart JSON -> Meridian bars, restricted to the requested session."""
+        chart = payload.get("chart") or {}
+        results = chart.get("result") or []
+        if not results:
+            return []
+        result = results[0] or {}
+        timestamps = result.get("timestamp") or []
+        quotes = ((result.get("indicators") or {}).get("quote") or [])
+        if not timestamps or not quotes:
+            return []
+        quote = quotes[0] or {}
+        tz_name = (result.get("meta") or {}).get("exchangeTimezoneName") or "America/New_York"
+        try:
+            exchange_tz = ZoneInfo(tz_name)
+        except Exception:
+            exchange_tz = dt.timezone.utc
+
+        bars: list[dict[str, Any]] = []
+        for i, epoch in enumerate(timestamps):
+            start = dt.datetime.fromtimestamp(epoch, dt.timezone.utc).astimezone(exchange_tz)
+            if start.date() != date:
                 continue
-            bars: list[dict[str, Any]] = []
-            for idx, row in sub.dropna(how="all").iterrows():
-                close = row.get("Close")
-                if close is None or (isinstance(close, float) and math.isnan(close)):
-                    continue
-                start = idx.to_pydatetime() if hasattr(idx, "to_pydatetime") else idx
-                bars.append({"start": start, "open": _f(row.get("Open")), "high": _f(row.get("High")),
-                             "low": _f(row.get("Low")), "close": _f(close), "volume": _i(row.get("Volume"))})
-            if bars:
-                out[symbol] = bars
-        return out
+            close = _at(quote, "close", i)
+            if _f(close) is None:
+                continue
+            bars.append({
+                "start": start,
+                "open": _f(_at(quote, "open", i)),
+                "high": _f(_at(quote, "high", i)),
+                "low": _f(_at(quote, "low", i)),
+                "close": _f(close),
+                "volume": _i(_at(quote, "volume", i)),
+            })
+        return bars
 
 
 def _f(v):
@@ -232,6 +286,11 @@ def _f(v):
 def _i(v):
     import math
     return None if v is None or (isinstance(v, float) and math.isnan(v)) else int(v)
+
+
+def _at(mapping: dict[str, Any], key: str, index: int):
+    values = mapping.get(key) or []
+    return values[index] if index < len(values) else None
 
 
 def intraday_state_rows(symbol: str, bars: list[dict[str, Any]], interval_min: int) -> list[tuple]:

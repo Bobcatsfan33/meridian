@@ -84,10 +84,8 @@ def test_run_intraday_no_fd_growth(tmp_db, monkeypatch):
 
 
 def test_download_intraday_closes_its_session(monkeypatch):
-    """The real fix: the intraday yfinance download reuses ONE session per run and closes
-    it (so the long-lived loop doesn't accumulate HTTP handles)."""
+    """The intraday chart downloader reuses one requests.Session and closes it."""
     import requests
-    import yfinance as yf
 
     from meridian.adapters.yfinance import YFinanceAdapter
 
@@ -99,6 +97,8 @@ def test_download_intraday_closes_its_session(monkeypatch):
             super().close()
 
     monkeypatch.setattr(requests, "Session", TrackedSession)
-    monkeypatch.setattr(yf, "download", lambda *a, **k: None)   # no network
+    monkeypatch.setattr(TrackedSession, "get",
+                        lambda self, *a, **k: type("R", (), {"status_code": 429})())
+    monkeypatch.setattr("meridian.adapters.yfinance.time.sleep", lambda _: None)
     YFinanceAdapter().download_intraday(["AAPL", "MSFT"], TARGET, "5m")
     assert closes["n"] >= 1, "download_intraday did not close its requests.Session"
